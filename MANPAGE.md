@@ -223,6 +223,12 @@ memory than /proc/meminfo. Meant for a file written from outside a sandbox
 whose own /proc/meminfo cannot see all the memory charged to its limit. A file
 that is missing, malformed or more than 5 seconds old is ignored.
 
+While the file is usable and available memory is above twice the SIGTERM
+threshold of `-m`, /proc/meminfo is reread at most every 5 seconds instead of
+on every poll (under gVisor each read can cost a lot of CPU); the file is
+still read on every poll. earlyoom never sends a signal without a fresh read
+of /proc/meminfo.
+
 #### -h, \-\-help
 this help text
 

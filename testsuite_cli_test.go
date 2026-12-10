@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -264,4 +265,86 @@ func TestHostMeminfoTriggersKill(t *testing.T) {
 		}
 	}
 	t.Errorf("earlyoom never acted on the host meminfo:\n%s", strings.Join(seen, "\n"))
+}
+
+// While a fresh --host-meminfo file reports plenty, earlyoom reuses its
+// /proc/meminfo read across polls. When the file drops to 1 % available, the
+// next poll sees it and earlyoom acts, without waiting for the reuse to end. "-m 1" keeps the reuse margin (twice
+// the SIGTERM threshold) below what the machine running the test has free.
+func TestHostMeminfoActsWhileReusingProcMeminfo(t *testing.T) {
+	memTotal, _ := parseMeminfo()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "host-meminfo")
+	availKiB := memTotal
+	writeHost := func() {
+		content := fmt.Sprintf("MemTotal: %d kB\nMemAvailable: %d kB\nTimestamp: %d\n",
+			memTotal, atomic.LoadInt64(&availKiB), time.Now().Unix())
+		tmp := filepath.Join(dir, "host-meminfo.tmp")
+		if err := ioutil.WriteFile(tmp, []byte(content), 0644); err != nil {
+			panic(err)
+		}
+		if err := os.Rename(tmp, path); err != nil {
+			panic(err)
+		}
+	}
+	// Rewrite the file the way its real writer does, so that it stays fresh
+	// however long earlyoom takes to start.
+	writeHost()
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				writeHost()
+			}
+		}
+	}()
+
+	cmd := exec.Command(earlyoomBinary, "-d", "--dryrun", "-r", "0", "-m", "1", "-s", "100", "--host-meminfo", path)
+	// Debug messages go to stdout, warnings to stderr
+	output, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stderr = cmd.Stdout
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Process.Kill()
+	timer := time.AfterFunc(30*time.Second, func() { cmd.Process.Kill() })
+	defer timer.Stop()
+
+	var seen []string
+	reusing := false
+	// Polls that ended after the drop was written. The poll that printed the
+	// reuse line ends after it, and one more may have read the file just
+	// before the drop landed.
+	pollsSinceDrop := 0
+	scanner := bufio.NewScanner(output)
+	for scanner.Scan() {
+		line := scanner.Text()
+		seen = append(seen, line)
+		if !reusing && strings.Contains(line, "reusing the /proc/meminfo read") {
+			reusing = true
+			atomic.StoreInt64(&availKiB, memTotal/100)
+			writeHost()
+		}
+		if reusing && strings.Contains(line, "adaptive sleep time") {
+			pollsSinceDrop++
+		}
+		if strings.HasPrefix(line, "low memory! at or below SIGTERM limits") {
+			if !reusing {
+				t.Errorf("earlyoom acted before it ever reused /proc/meminfo:\n%s", strings.Join(seen, "\n"))
+			} else if pollsSinceDrop > 2 {
+				t.Errorf("earlyoom took %d polls to act on the host meminfo:\n%s", pollsSinceDrop, strings.Join(seen, "\n"))
+			}
+			return
+		}
+	}
+	t.Errorf("earlyoom never acted on the host meminfo (reused /proc/meminfo: %v):\n%s", reusing, strings.Join(seen, "\n"))
 }
