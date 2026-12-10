@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io/ioutil"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -629,6 +630,96 @@ func Test_apply_host_meminfo(t *testing.T) {
 			}
 			if tc.want == hostMeminfoApplied && (m.MemAvailableKiB != 80000 || m.UserMemTotalKiB != 1000000) {
 				t.Errorf("have avail=%d of %d KiB, want the host's 80000 of 1000000", m.MemAvailableKiB, m.UserMemTotalKiB)
+			}
+		})
+	}
+}
+
+// A /proc/meminfo read can stand in for a new one only while the host file is
+// usable, the read is younger than the reuse limit, and memory available is
+// above the margin.
+func Test_proc_meminfo_reusable(t *testing.T) {
+	const margin = 20
+	tcs := []struct {
+		name    string
+		res     hostMeminfoResult
+		ageSec  float64
+		percent float64
+		want    bool
+	}{
+		{"host lower", hostMeminfoApplied, 0, 50, true},
+		{"host not lower", hostMeminfoNotLower, 0, 50, true},
+		{"host missing", hostMeminfoMissing, 0, 50, false},
+		{"host invalid", hostMeminfoInvalid, 0, 50, false},
+		{"host stale", hostMeminfoStale, 0, 50, false},
+		{"just young enough", hostMeminfoNotLower, procMeminfoReuseMaxAgeSec - 0.01, 50, true},
+		{"too old", hostMeminfoNotLower, procMeminfoReuseMaxAgeSec, 50, false},
+		{"just above margin", hostMeminfoNotLower, 0, margin + 0.01, true},
+		{"at margin", hostMeminfoNotLower, 0, margin, false},
+		{"at SIGTERM threshold", hostMeminfoApplied, 0, margin / 2, false},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			m := sandboxMeminfo(1000000, int64(tc.percent*10000), 1000000)
+			if have := proc_meminfo_reusable(&m, tc.res, tc.ageSec, margin); have != tc.want {
+				t.Errorf("want=%v have=%v", tc.want, have)
+			}
+		})
+	}
+}
+
+// poll_meminfo() reads the host file on every call, and reuses the last
+// /proc/meminfo read only while the host file is usable and memory available
+// is above the margin. Each case first takes a real read with
+// parse_meminfo(), so the snapshot is fresh.
+func Test_poll_meminfo(t *testing.T) {
+	procdir_path("/proc")
+	defer set_host_meminfo_path("")
+	path := filepath.Join(t.TempDir(), "host-meminfo")
+	now := time.Now().Unix()
+	host := func(availPercent int64, ts int64) string {
+		return fmt.Sprintf("MemTotal: 1000000 kB\nMemAvailable: %d kB\nTimestamp: %d\n", availPercent*10000, ts)
+	}
+	tcs := []struct {
+		name string
+		// --host-meminfo contents; "" means no --host-meminfo, and "missing"
+		// that the file does not exist
+		content string
+		margin  float64
+		want    bool
+	}{
+		{"usable and ample", host(100, now), 1, true},
+		{"usable, ample, host lower", host(5, now), 1, true},
+		{"stale", host(100, now-hostMeminfoMaxAgeSec-1), 1, false},
+		{"missing", "missing", 1, false},
+		{"invalid", "MemTotal: 1000000 kB\n", 1, false},
+		{"host near threshold", host(10, now), 20, false},
+		// No /proc/meminfo reports more than 100 % available
+		{"/proc near threshold", host(100, now), 100, false},
+		{"no --host-meminfo", "", 0, false},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			os.Remove(path)
+			switch tc.content {
+			case "":
+				set_host_meminfo_path("")
+			case "missing":
+				set_host_meminfo_path(path)
+			default:
+				set_host_meminfo_path(path)
+				if err := ioutil.WriteFile(path, []byte(tc.content), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			parse_meminfo()
+			m := poll_meminfo(tc.margin)
+			if bool(m.proc_meminfo_reused) != tc.want {
+				t.Errorf("proc_meminfo_reused want=%v have=%v", tc.want, m.proc_meminfo_reused)
+			}
+			if tc.content == host(5, now) && (!bool(m.host_limited) || m.MemAvailablePercent != 5) {
+				t.Errorf("host file not applied to the reused read: host_limited=%v MemAvailablePercent=%v",
+					m.host_limited, m.MemAvailablePercent)
 			}
 		})
 	}

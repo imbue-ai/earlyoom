@@ -500,7 +500,9 @@ static unsigned sleep_time_ms(const poll_loop_args_t* args, const meminfo_t* m)
         mem_headroom_kib = 0;
     }
     long long swap_headroom_kib = (long long)((m->SwapFreePercent - args->swap_term_percent) * (double)m->SwapTotalKiB / 100);
-    if (swap_headroom_kib < 0) {
+    // A reused /proc/meminfo read's swap figures can be seconds old, and the
+    // host file has none to check them against.
+    if (swap_headroom_kib < 0 || m->proc_meminfo_reused) {
         swap_headroom_kib = 0;
     }
     long long ms = mem_headroom_kib / mem_fill_rate + swap_headroom_kib / swap_fill_rate;
@@ -533,10 +535,20 @@ static void poll_loop(const poll_loop_args_t* args)
     // Print a a memory report when this reaches zero. We start at zero so
     // we print the first report immediately.
     int report_countdown_ms = 0;
+    // With --host-meminfo, a poll may reuse an earlier /proc/meminfo read
+    // while memory available is above twice the SIGTERM threshold. The host
+    // file, still read on every poll, sees new allocations; the margin covers
+    // the two sources drifting apart during the reuse.
+    const double reuse_above_percent = 2 * args->mem_term_percent;
 
     while (1) {
-        meminfo_t m = parse_meminfo();
+        meminfo_t m = poll_meminfo(reuse_above_percent);
         int sig = lowmem_sig(args, &m);
+        if (sig && m.proc_meminfo_reused) {
+            // Never act on a reused read
+            m = parse_meminfo();
+            sig = lowmem_sig(args, &m);
+        }
         if (sig && m.host_limited) {
             warn("mem avail below is from host meminfo %s\n", host_meminfo_path);
         }

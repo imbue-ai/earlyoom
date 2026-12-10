@@ -295,7 +295,10 @@ const (
 	hostMeminfoNotLower  = C.HOST_MEMINFO_NOT_LOWER
 	hostMeminfoInvalid   = C.HOST_MEMINFO_INVALID
 	hostMeminfoStale     = C.HOST_MEMINFO_STALE
+	hostMeminfoMissing   = C.HOST_MEMINFO_MISSING
 	hostMeminfoMaxAgeSec = C.HOST_MEMINFO_MAX_AGE_S
+
+	procMeminfoReuseMaxAgeSec = C.PROC_MEMINFO_REUSE_MAX_AGE_S
 )
 
 func apply_host_meminfo(m *C.meminfo_t, buf string, nowSec int64) hostMeminfoResult {
@@ -306,6 +309,24 @@ func apply_host_meminfo(m *C.meminfo_t, buf string, nowSec int64) hostMeminfoRes
 
 func host_meminfo_result_name(res hostMeminfoResult) string {
 	return C.GoString(C.host_meminfo_result_name(res))
+}
+
+// set_host_meminfo_path sets --host-meminfo, or clears it when path is "".
+// The C string is never freed; the tests are short-lived.
+func set_host_meminfo_path(path string) {
+	if path == "" {
+		C.host_meminfo_path = nil
+	} else {
+		C.host_meminfo_path = C.CString(path)
+	}
+}
+
+func poll_meminfo(reuseAbovePercent float64) C.meminfo_t {
+	return C.poll_meminfo(C.double(reuseAbovePercent))
+}
+
+func proc_meminfo_reusable(m *C.meminfo_t, res hostMeminfoResult, ageSec float64, reuseAbovePercent float64) bool {
+	return bool(C.proc_meminfo_reusable(m, res, C.double(ageSec), C.double(reuseAbovePercent)))
 }
 
 func parse_proc_pid_status(pid int) (res bool, out C.pid_status_t) {

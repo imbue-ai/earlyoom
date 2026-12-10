@@ -18,7 +18,26 @@
 #include "msg.h"
 #include "proc_pid.h"
 
-static void apply_host_meminfo_file(meminfo_t* m);
+static const char* read_host_meminfo_file(char* buf, size_t size);
+static void note_host_meminfo_result(host_meminfo_result_t res);
+
+static bool host_meminfo_usable(host_meminfo_result_t res)
+{
+    return res == HOST_MEMINFO_APPLIED || res == HOST_MEMINFO_NOT_LOWER;
+}
+
+// The last read of /proc/meminfo itself, before the host file is applied,
+// and when it was taken (CLOCK_MONOTONIC seconds). See poll_meminfo().
+static meminfo_t proc_snapshot;
+static double proc_snapshot_time_s;
+static bool have_proc_snapshot = false;
+
+static double monotonic_s(void)
+{
+    struct timespec ts = { 0 };
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
 
 /* Parse the contents of /proc/meminfo (in buf), return value of "name"
  * (example: "MemTotal:")
@@ -63,11 +82,12 @@ static long long available_guesstimate(const char* buf)
     return MemFree + Cached + Buffers - Shmem;
 }
 
-/* Parse /proc/meminfo.
+/* Read and parse /proc/meminfo, without the --host-meminfo file, and keep
+ * the result as the snapshot poll_meminfo() may reuse.
  * This function either returns valid data or kills the process
  * with a fatal error.
  */
-meminfo_t parse_meminfo()
+static meminfo_t read_proc_meminfo(void)
 {
     // Note that we do not need to close static FDs that we ensure to
     // `fopen()` maximally once.
@@ -122,9 +142,68 @@ meminfo_t parse_meminfo()
         m.SwapFreePercent = 0;
     }
 
+    proc_snapshot = m;
+    proc_snapshot_time_s = monotonic_s();
+    have_proc_snapshot = true;
+    return m;
+}
+
+/* Read /proc/meminfo and apply the --host-meminfo file, if any.
+ * This function either returns valid data or kills the process
+ * with a fatal error.
+ */
+meminfo_t parse_meminfo()
+{
+    meminfo_t m = read_proc_meminfo();
     if (host_meminfo_path != NULL) {
-        apply_host_meminfo_file(&m);
+        char buf[1024] = { 0 };
+        const char* host = read_host_meminfo_file(buf, sizeof(buf));
+        note_host_meminfo_result(apply_host_meminfo(&m, host, (long long)time(NULL)));
     }
+    return m;
+}
+
+/* Whether a poll may use `m`, a /proc/meminfo read taken `age_s` seconds ago
+ * with the --host-meminfo file applied with result `res`, instead of reading
+ * /proc/meminfo again. Only while the host file is usable: it is read on
+ * every poll and sees memory being allocated. Only while memory available is
+ * above `reuse_above_percent`, which keeps a reused read from ever being at
+ * the thresholds.
+ */
+bool proc_meminfo_reusable(const meminfo_t* m, host_meminfo_result_t res, double age_s, double reuse_above_percent)
+{
+    return host_meminfo_usable(res) && age_s < PROC_MEMINFO_REUSE_MAX_AGE_S && m->MemAvailablePercent > reuse_above_percent;
+}
+
+/* parse_meminfo() for the poll loop. Under gVisor, a read of /proc/meminfo
+ * can make the sandbox recount the memory it uses, which costs up to hundreds
+ * of milliseconds of CPU in a large sandbox. So with --host-meminfo, the host
+ * file is read on every call, and /proc/meminfo is read again only when
+ * proc_meminfo_reusable() says the last read cannot be reused. Without
+ * --host-meminfo this is parse_meminfo().
+ */
+meminfo_t poll_meminfo(double reuse_above_percent)
+{
+    if (host_meminfo_path == NULL) {
+        return parse_meminfo();
+    }
+    char buf[1024] = { 0 };
+    const char* host = read_host_meminfo_file(buf, sizeof(buf));
+    long long now_s = (long long)time(NULL);
+
+    if (have_proc_snapshot) {
+        meminfo_t m = proc_snapshot;
+        host_meminfo_result_t res = apply_host_meminfo(&m, host, now_s);
+        double age_s = monotonic_s() - proc_snapshot_time_s;
+        if (proc_meminfo_reusable(&m, res, age_s, reuse_above_percent)) {
+            note_host_meminfo_result(res);
+            m.proc_meminfo_reused = true;
+            debug("%s: reusing the /proc/meminfo read from %.1f s ago\n", __func__, age_s);
+            return m;
+        }
+    }
+    meminfo_t m = read_proc_meminfo();
+    note_host_meminfo_result(apply_host_meminfo(&m, host, now_s));
     return m;
 }
 
@@ -155,10 +234,14 @@ const char* host_meminfo_result_name(host_meminfo_result_t res)
  * A sandbox's own /proc/meminfo can overstate its headroom: under gVisor it
  * cannot see the memory the sandbox runtime itself is charged, and its
  * MemTotal is the limit at sandbox start even if the limit was lowered since.
- * Whichever source reports less headroom wins.
+ * Whichever source reports less headroom wins. A NULL buf means the file
+ * could not be read.
  */
 host_meminfo_result_t apply_host_meminfo(meminfo_t* m, const char* buf, long long now_s)
 {
+    if (buf == NULL) {
+        return HOST_MEMINFO_MISSING;
+    }
     long long total = get_entry("MemTotal:", buf);
     long long avail = get_entry("MemAvailable:", buf);
     long long ts = get_entry("Timestamp:", buf);
@@ -179,27 +262,31 @@ host_meminfo_result_t apply_host_meminfo(meminfo_t* m, const char* buf, long lon
     return HOST_MEMINFO_APPLIED;
 }
 
-/* Read host_meminfo_path and apply it to `m`. The file is reopened on every
- * call: its writer replaces it by rename, and a descriptor kept open would go
- * on reading the replaced file. Changes between a usable and an unusable file
- * are logged once each, not on every poll. */
-static void apply_host_meminfo_file(meminfo_t* m)
+/* Read host_meminfo_path into buf (zero-filled, of `size` bytes). Returns buf,
+ * or NULL if the file is missing, unreadable or empty. The file is reopened
+ * on every call: its writer replaces it by rename, and a descriptor kept open
+ * would go on reading the replaced file. */
+static const char* read_host_meminfo_file(char* buf, size_t size)
+{
+    FILE* f = fopen(host_meminfo_path, "r");
+    if (f == NULL) {
+        return NULL;
+    }
+    size_t len = fread(buf, 1, size - 1, f);
+    bool read_error = ferror(f);
+    fclose(f);
+    if (read_error || len == 0) {
+        return NULL;
+    }
+    return buf;
+}
+
+/* Log changes between a usable and an unusable host file once each, not on
+ * every poll. */
+static void note_host_meminfo_result(host_meminfo_result_t res)
 {
     static bool usable = true;
-    char buf[1024] = { 0 };
-    host_meminfo_result_t res = HOST_MEMINFO_MISSING;
-
-    FILE* f = fopen(host_meminfo_path, "r");
-    if (f != NULL) {
-        size_t len = fread(buf, 1, sizeof(buf) - 1, f);
-        bool read_error = ferror(f);
-        fclose(f);
-        if (!read_error && len > 0) {
-            res = apply_host_meminfo(m, buf, (long long)time(NULL));
-        }
-    }
-
-    bool now_usable = res == HOST_MEMINFO_APPLIED || res == HOST_MEMINFO_NOT_LOWER;
+    bool now_usable = host_meminfo_usable(res);
     if (usable && !now_usable) {
         warn("host meminfo %s is %s, using /proc/meminfo alone\n", host_meminfo_path, host_meminfo_result_name(res));
     } else if (!usable && now_usable) {

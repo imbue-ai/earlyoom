@@ -113,6 +113,17 @@ malformed, or more than 5 seconds old is ignored, and earlyoom logs when that
 starts and stops being the case. The victim's badness still uses the sandbox's
 `MemTotal`.
 
+Under gVisor, reading `/proc/meminfo` can make the sandbox recount the memory
+it uses, which in a large sandbox costs up to hundreds of milliseconds of CPU
+per read. So while the file is usable and memory available (the lower of the
+two sources) is above twice the SIGTERM threshold of `-m`, a poll reuses the
+last `/proc/meminfo` read, for at most 5 seconds, instead of reading it again.
+The file itself is still read on every poll, and a poll that finds it unusable
+or memory available at or below that margin reads `/proc/meminfo` at once. A
+signal is never sent on a reused read: the check after choosing a victim always
+reads `/proc/meminfo`. While a read is reused, the poll interval does not count
+swap headroom, since the swap figures come from that read.
+
 **Releases.** A `v*` tag publishes static binaries for
 `earlyoom-x86_64-unknown-linux` and `earlyoom-aarch64-unknown-linux`, each with
 a `.sha256`. CI also runs the binary under gVisor (`runsc`) with a memory limit
